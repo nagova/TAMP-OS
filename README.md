@@ -138,6 +138,7 @@ Before loading any image into TAMP-OS, perform these simple preventive edits in 
 - **In Classic TAMP-OS Mode:**
   - *Relief height:* Total height excursion between darkest and lightest pixels (default: 3.0 mm).
   - *Invert:* Enable (`On`) for TEM or histochemically stained specimens where the structure of interest is dark on a bright background.
+  - *Smart BG (per-image checkbox next to Invert):* Enable (`On`) for micrographs where **dark particles/crystals sit on a bright substrate over a dark empty background** (solving the polarity paradox). Separates void (low), substrate (mid), and protruding objects (high), with **`Faceted`** (analytical polyhedral crystals) or **`Smooth`** (organic) sculpting and a live **`Mask overlay`** diagnostic preview.
   - *Blur:* Gaussian smoothing sigma (default: 1.2) to suppress high-frequency detector shot noise.
 - **In TAMP-OS Chroma Mode:**
   - *Colormap:* Select the palette matching your scientific source (`Inferno`, `Viridis`, `Turbo`, `SVD Chromatic`).
@@ -193,6 +194,7 @@ TAMP-OS v2 provides two distinct tactile mapping paradigms depending on the scie
 | Scientific Imaging Technique | Recommended Mode | Colormap / Setting | Scientific Rationale |
 | :--- | :--- | :--- | :--- |
 | **Scanning Electron Microscopy (SEM)** | **TAMP-OS** | `Invert: Off` | Measures surface topography and electron scattering; direct heightmapping faithfully conveys true physical contours. |
+| **SEM with Dark Particles on Bright Substrate + Dark Void** | **TAMP-OS** | `Smart BG: On` (`Faceted`) | Separates empty dark background (lowest), curved bright substrate (mid-level), and protruding dark crystals/nanoparticles (highest) without turning particles into pits or raising the void into walls. |
 | **Transmission Electron Microscopy (TEM)** | **TAMP-OS** | `Invert: On` | Electron-dense features appear dark against a bright beam background; `Invert: On` elevates structures of interest. |
 | **Operando / In Situ Optical Microscopy** | **Chroma** | `Inferno` | Displays continuous chemical diffusion (e.g. Li intercalation); ramp and texture communicate concentration magnitude. |
 | **Confocal Fluorescence Microscopy** | **Chroma** | `Viridis` or `SVD` | Fluorophore emission gradient indicates quantitative molecular density; prevents severe luminance collapse. |
@@ -216,6 +218,7 @@ Chroma mode enforces a macroscopic elevation ramp ($Z_{\text{ramp}}$) engineered
 | **Quality (Presets)** | `Low` (128 px)<br>`Medium` (256 px)<br>`High` (512 px) | `Medium` | Governs mesh triangle density and file footprint (~2.3 MB to ~37.5 MB STL). | Use `Low` for quick validation prints; use `High` for intricate microstructures and high-resolution microscopy. |
 | **Relief height** | 1.0 – 5.0 mm | 3.0 mm | Net vertical height between darkest and lightest pixels. Controls tactile contrast. | Lower to 1.5–2.0 mm on noisy scans to prevent sharp spikes; raise to 3.5–4.0 mm on low-contrast images. |
 | **Invert** | `Off` / `On` | `Off` (Light = High) | Inverts polarity: `Off` raises light pixels; `On` raises dark pixels. | Enable (`On`) for TEM or histochemically stained specimens where features of interest are dark. |
+| **Smart BG** | `Off` / `On` (per image) | `Off` | Activates 3-layer object relief: keeps dark void at the base, inpaints the substrate continuously, and elevates detected objects (`Faceted` polyhedra or `Smooth` organic). | Enable when dark particles sit on a bright substrate surrounded by dark background, or when bright particles need crisp separation from a substrate. |
 | **Blur (sigma)** | 0.0 – 3.0 | 1.2 | Applies 2D Gaussian smoothing before mesh triangulation. Suppresses sensor shot noise. | Increase if the printed piece feels harsh from detector noise; reduce to 0.5 if the image is crisp. |
 | **Base thickness** | 0.8 – 3.0 mm | 1.2 mm | Solid flat base plate beneath the relief. | Keep at 1.2 mm for optimal stiffness. For large prints (>150 mm) or wide nozzles, increase to 1.6–2.0 mm to prevent warping. |
 | **Nozzle & Layer** | Nozzles: 0.2, 0.4, 0.6 mm<br>Layers: 0.08 – 0.20 mm | 0.4 mm nozzle<br>0.12 mm layer | Defines vertical stepping and minimum resolvable in-plane feature size. | Use a 0.2 mm nozzle and 0.08 mm layer height when sub-millimeter cellular details are required. |
@@ -335,6 +338,12 @@ Each normalized pixel is translated into physical elevation $Z$:
 $$Z(x,y) = Z_{\text{base}} + I_{\text{final}}(x,y) \cdot h_{\text{relief}}$$
 where $Z_{\text{base}}$ (typically 1.2 mm) creates a rigid foundation preventing thermal warping on the build plate, and $h_{\text{relief}}$ (1.0–5.0 mm) establishes clear tactile contrast easily discernable by finger pads.
 
+#### 4. Smart BG: 3-Layer Object & Polyhedral Relief (Optional, Per-Image)
+When a specimen exhibits non-monotonic intensity-to-height contrast—such as dark faceted nanocrystals sitting atop a bright curved substrate surrounded by a dark SEM void—neither `Invert: Off` nor `Invert: On` preserves true 3D physical order. Enabling **`Smart BG`** runs a lightweight, zero-ML-dependency `numpy`/`scipy` pipeline:
+1. **Void Background Isolation:** Separates smooth, low-gradient dark void regions from textured specimen surfaces while keeping internal dark cavities enclosed inside the foreground.
+2. **Curvature-Aware Substrate Estimation & Hysteresis Detection:** Extrapolates foreground intensities across the void boundary, applies morphological grey-closing/opening with a particle-scaled disk, and extracts object masks via dual-threshold hysteresis propagation.
+3. **Substrate Inpainting & Analytical Polyhedral Sculpting:** Smoothly inpaints the substrate height underneath detected particles so curved carriers stay continuous, then elevates each object above the substrate. In **`Faceted`** mode, merged clusters are separated via distance-transform peak partitioning, each crystal hull is simplified to crisp straight edges, and an exact continuous half-plane Signed Distance Field (SDF) generates flat sloped crystal facets and polygonal top tables free of pixel stair-stepping. In **`Smooth`** mode, organic silhouettes are sculpted with a gentle bevel.
+
 ---
 
 ### B. TAMP-OS Chroma Engine: Chromatic Decoding & Dual-Scale Haptic Modulation
@@ -379,7 +388,7 @@ $$Z_{\text{total}}(x,y) = Z_{\text{base}} + Z_{\text{ramp}}(x,y) + Z_{\text{text
 ### C. Watertight 2-Manifold Mesh Synthesis
 
 Both engines feed into the same geometric mesh generator to guarantee error-free 3D printing:
-1. **Upper Topographic Surface:** 2D grid partitioned with steps $\Delta x = W / (cols - 1)$ and $\Delta y = H / (rows - 1)$. Each cell is triangulated into two faces with outward (+Z) normals.
+1. **Upper Topographic Surface:** 2D grid partitioned with steps $\Delta x = W / (cols - 1)$ and $\Delta y = H / (rows - 1)$. Each cell is triangulated into two faces with outward (+Z) normals using **adaptive diagonal splitting** (selecting the diagonal with smaller vertical elevation difference to eliminate sawtooth aliasing along diagonal crystal ridges and contours).
 2. **Planar Bottom Slab ($Z = 0$):** Flat bottom plane with downward (-Z) normals, guaranteeing clean bed adhesion.
 3. **Vertical Perimeter Side Walls:** Four rectangular triangular skirts seal the boundaries ($x=0$, $x=W$, $y=0$, $y=H$) connecting relief contours to $Z=0$.
 The resulting watertight solid contains exactly $(rows-1)(cols-1)\times 4 + 4(rows+cols-2)$ triangles, ensuring instant compatibility with any slicer without requiring mesh repair operations.

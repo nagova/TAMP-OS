@@ -15,12 +15,14 @@ datas += [
 hiddenimports = [
     'scipy.spatial',
     'scipy.spatial.ckdtree',
+    'scipy.spatial._qhull',
     'scipy.ndimage',
     'matplotlib.backends.backend_tkagg',
     'stl',
     'stl.mesh',
     'PIL',
     'PIL.Image',
+    'PIL.ImageDraw',
     'PIL.ImageTk',
 ]
 

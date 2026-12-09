@@ -23,9 +23,10 @@ import threading
 from pathlib import Path
 
 import numpy as np
-from PIL import Image, ImageTk
+from PIL import Image, ImageDraw, ImageTk
+from scipy import ndimage
 from scipy.ndimage import gaussian_filter
-from scipy.spatial import cKDTree
+from scipy.spatial import cKDTree, ConvexHull
 from stl import mesh as stl_mesh
 
 import matplotlib
@@ -74,7 +75,17 @@ DEFAULT_SETTINGS = {
     "chroma_ramp_elevation": 1.8,
     "chroma_texture": "Honeycomb",
     "chroma_texture_relief": 0.6,
-    "chroma_polarity_inverted": False
+    "chroma_polarity_inverted": False,
+    # Object & Layer Relief (inside TAMP-OS Classic)
+    "obj_detect_enabled": False,
+    "obj_polarity": "Dark on bright",  # "Dark on bright" or "Bright on dark"
+    "obj_bg_sens": 0.50,
+    "obj_sens": 0.50,
+    "obj_size": 0.50,
+    "obj_substrate_lift": 0.35,
+    "obj_height": 0.45,
+    "obj_shape": "Faceted",  # "Faceted" (polyhedral/crystalline) or "Smooth" (organic)
+    "obj_preview_mode": "Relief 3D",  # "Relief 3D" or "Mask overlay"
 }
 
 
@@ -239,9 +250,13 @@ def heightmap_to_stl(heightmap, output_path, base_thickness_mm=1.2,
             x3, y3 = (c + 1) * dx, (r + 1) * dy
             z00, z10, z01, z11 = z_top[r, c], z_top[r, c + 1], z_top[r + 1, c], z_top[r + 1, c + 1]
 
-            # Top surface
-            add_tri([x0, y0, z00], [x1, y0, z10], [x2, y2, z01])
-            add_tri([x1, y0, z10], [x3, y3, z11], [x2, y2, z01])
+            # Top surface (adaptive diagonal follows slopes/crystal ridges cleanly)
+            if abs(z00 - z11) < abs(z10 - z01):
+                add_tri([x0, y0, z00], [x1, y0, z10], [x3, y3, z11])
+                add_tri([x0, y0, z00], [x3, y3, z11], [x2, y2, z01])
+            else:
+                add_tri([x0, y0, z00], [x1, y0, z10], [x2, y2, z01])
+                add_tri([x1, y0, z10], [x3, y3, z11], [x2, y2, z01])
             # Bottom plane
             add_tri([x0, y0, 0], [x2, y2, 0], [x1, y0, 0])
             add_tri([x1, y0, 0], [x2, y2, 0], [x3, y3, 0])
@@ -303,8 +318,12 @@ def surface_z_to_stl(Z, output_path, physical_size_mm=(100.0, 75.0)):
             x3, y3 = (c + 1) * dx, (r + 1) * dy
             z00, z10, z01, z11 = z_top[r, c], z_top[r, c + 1], z_top[r + 1, c], z_top[r + 1, c + 1]
 
-            add_tri([x0, y0, z00], [x1, y0, z10], [x2, y2, z01])
-            add_tri([x1, y0, z10], [x3, y3, z11], [x2, y2, z01])
+            if abs(z00 - z11) < abs(z10 - z01):
+                add_tri([x0, y0, z00], [x1, y0, z10], [x3, y3, z11])
+                add_tri([x0, y0, z00], [x3, y3, z11], [x2, y2, z01])
+            else:
+                add_tri([x0, y0, z00], [x1, y0, z10], [x2, y2, z01])
+                add_tri([x1, y0, z10], [x3, y3, z11], [x2, y2, z01])
             add_tri([x0, y0, 0], [x2, y2, 0], [x1, y0, 0])
             add_tri([x1, y0, 0], [x2, y2, 0], [x3, y3, 0])
 
@@ -584,6 +603,445 @@ def apply_texture(scalar_field, texture_type, physical_size_mm, relief_mm, polar
 
 
 # ==============================================================================
+# SECTION 4B: OBJECT & LAYER RELIEF ENGINE (PURE NUMPY + SCIPY, ZERO ML DEPS)
+# ==============================================================================
+
+def compute_otsu_threshold(vals):
+    """Compute optimal Otsu threshold on a 1D array of float values."""
+    if vals.size < 10:
+        return 0.5
+    lo, hi = float(np.min(vals)), float(np.max(vals))
+    if hi - lo < 1e-5:
+        return lo
+    hist, bin_edges = np.histogram(vals, bins=256, range=(lo, hi))
+    bin_centers = 0.5 * (bin_edges[:-1] + bin_edges[1:])
+    w1 = np.cumsum(hist).astype(np.float64)
+    w2 = np.cumsum(hist[::-1])[::-1].astype(np.float64)
+    m1 = np.cumsum(hist * bin_centers) / np.maximum(w1, 1e-8)
+    m2 = (np.cumsum((hist * bin_centers)[::-1]) / np.maximum(w2[::-1], 1e-8))[::-1]
+    var_between = w1[:-1] * w2[1:] * (m1[:-1] - m2[1:]) ** 2
+    return float(bin_centers[np.argmax(var_between)])
+
+
+def _morph_clean_border_safe(mask, close_it=2, open_it=1):
+    """Apply morphological closing then opening with edge-padding so image borders are not eroded."""
+    pad = max(close_it, open_it) + 2
+    p = np.pad(mask, pad, mode="edge")
+    if close_it > 0:
+        p = ndimage.binary_closing(p, iterations=close_it)
+    if open_it > 0:
+        p = ndimage.binary_opening(p, iterations=open_it)
+    return p[pad:-pad, pad:-pad]
+
+
+def _disk_footprint(radius):
+    """Return a circular boolean structuring element of given integer radius."""
+    r = max(1, int(radius))
+    y, x = np.ogrid[-r:r + 1, -r:r + 1]
+    return (x * x + y * y) <= r * r
+
+
+def detect_object_layers(arr_u8, bg_sensitivity=0.50, obj_sensitivity=0.50,
+                         obj_size=0.50, obj_polarity="Dark on bright"):
+    """
+    Segment a grayscale microscopy image into 3 semantic tactile layers:
+      Layer 0 (bg_mask):  Empty dark background / void -> Z = base
+      Layer 1 (fg & ~obj): Substrate / carrier (e.g., bright sphere) -> intermediate Z
+      Layer 2 (obj_mask): Protruding particles/crystals on substrate -> raised Z
+
+    Uses illumination-invariant curvature-aware morphological background estimation
+    plus dual-threshold hysteresis propagation so faceted crystals are captured cleanly
+    without leaking into curved sphere shadows.
+
+    Returns:
+      (bg_mask, obj_mask, contrast, n_objects)
+    """
+    h, w = arr_u8.shape
+    arr = arr_u8.astype(np.float32) / 255.0
+    smooth = gaussian_filter(arr, sigma=1.0)
+    is_dark_obj = "dark" in str(obj_polarity).lower().split("on")[0]
+
+    # --- STEP 1: BACKGROUND (DARK VOID) DETECTION ---
+    gy, gx = np.gradient(smooth)
+    local_tex = gaussian_filter(np.hypot(gx, gy), sigma=3.0)
+
+    if bg_sensitivity <= 0.02:
+        bg_mask = np.zeros((h, w), dtype=bool)
+    else:
+        t_otsu = compute_otsu_threshold(smooth)
+        p50 = float(np.median(smooth))
+        t_bg_high = min(t_otsu * (0.50 + 0.50 * bg_sensitivity),
+                        p50 * (0.42 + 0.44 * bg_sensitivity))
+        t_bg_seed = t_bg_high * 0.78
+        tex_seed_max = 0.007 + 0.011 * bg_sensitivity
+        tex_cand_max = 0.016 + 0.020 * bg_sensitivity
+
+        bg_seeds = (smooth < t_bg_seed) & (local_tex < tex_seed_max)
+        bg_cand = (smooth < t_bg_high) & (local_tex < tex_cand_max)
+
+        if np.any(bg_seeds):
+            bg_grown = ndimage.binary_propagation(bg_seeds, mask=bg_cand)
+            lbl, n = ndimage.label(bg_grown)
+            counts = np.bincount(lbl.ravel())
+            border_labels = set(np.unique(np.concatenate([
+                lbl[0, :], lbl[-1, :], lbl[:, 0], lbl[:, -1]
+            ])))
+            border_labels.discard(0)
+            min_bg_border = max(40, int(0.020 * h * w))
+            min_bg_inner = max(80, int(0.045 * h * w))
+
+            keep = np.zeros(n + 1, dtype=bool)
+            for i in range(1, n + 1):
+                if (i in border_labels and counts[i] >= min_bg_border) or (counts[i] >= min_bg_inner):
+                    keep[i] = True
+            bg_mask = keep[lbl]
+
+            if np.any(bg_mask):
+                bg_mask = _morph_clean_border_safe(bg_mask, close_it=2, open_it=1)
+                # Prevent isolated dark holes inside a sphere from becoming background
+                fg_filled = ndimage.binary_fill_holes(~bg_mask)
+                bg_mask = ~fg_filled
+        else:
+            bg_mask = np.zeros((h, w), dtype=bool)
+
+    fg_mask = ~bg_mask
+    if fg_mask.mean() < 0.05:
+        bg_mask[:] = False
+        fg_mask[:] = True
+
+    # --- STEP 2: CURVATURE-AWARE LOCAL SUBSTRATE ESTIMATION ---
+    ds = 4
+    sh, sw = max(8, h // ds), max(8, w // ds)
+    rad_full = max(6, int(round(min(h, w) * (0.035 + 0.075 * obj_size))))
+    rad_ds = max(3, int(round(rad_full / ds)))
+    fp = _disk_footprint(rad_ds)
+
+    # Nearest-neighbor extrapolation of foreground into background prevents false rim halos
+    if np.any(bg_mask):
+        _, nearest_idx = ndimage.distance_transform_edt(bg_mask, return_indices=True)
+        arr_extrap = smooth[nearest_idx[0], nearest_idx[1]]
+    else:
+        arr_extrap = smooth
+
+    arr_ds = ndimage.zoom(arr_extrap, (sh / h, sw / w), order=1)
+    if is_dark_obj:
+        substr_ds = ndimage.grey_closing(arr_ds, footprint=fp)
+        p75_ds = ndimage.percentile_filter(arr_ds, percentile=75, footprint=fp)
+        substr_ds = 0.65 * substr_ds + 0.35 * p75_ds
+    else:
+        substr_ds = ndimage.grey_opening(arr_ds, footprint=fp)
+        p25_ds = ndimage.percentile_filter(arr_ds, percentile=25, footprint=fp)
+        substr_ds = 0.65 * substr_ds + 0.35 * p25_ds
+
+    substr_ds = gaussian_filter(substr_ds, sigma=1.2)
+    substr_est = ndimage.zoom(substr_ds, (h / sh, w / sw), order=1)[:h, :w]
+
+    # --- STEP 3: HYSTERESIS OBJECT / PARTICLE DETECTION ---
+    if is_dark_obj:
+        contrast = np.clip(substr_est - smooth, 0.0, 1.0) * fg_mask
+    else:
+        contrast = np.clip(smooth - substr_est, 0.0, 1.0) * fg_mask
+
+    c_fg = contrast[fg_mask]
+    t_auto = compute_otsu_threshold(c_fg)
+    sens_factor = 1.80 - 1.35 * obj_sensitivity
+    t_high = max(0.060, t_auto * sens_factor)
+    t_low = t_high * 0.62
+
+    obj_seeds = (contrast > t_high) & fg_mask
+    obj_cand = (contrast > t_low) & fg_mask
+    obj_seeds = ndimage.binary_opening(obj_seeds, iterations=1)
+
+    if np.any(obj_seeds):
+        obj_mask = ndimage.binary_propagation(obj_seeds, mask=obj_cand)
+        obj_mask = _morph_clean_border_safe(obj_mask, close_it=2, open_it=1)
+        obj_mask = ndimage.binary_fill_holes(obj_mask)
+
+        olbl, on = ndimage.label(obj_mask)
+        ocounts = np.bincount(olbl.ravel())
+        min_obj_area = max(10, int(0.00055 * h * w))
+        okeep = np.zeros(on + 1, dtype=bool)
+        okeep[1:] = ocounts[1:] >= min_obj_area
+        obj_mask = okeep[olbl] & fg_mask
+        n_objects = int(okeep[1:].sum())
+    else:
+        obj_mask = np.zeros((h, w), dtype=bool)
+        n_objects = 0
+
+    return bg_mask, obj_mask, contrast.astype(np.float32), n_objects
+
+
+def _watershed_split_edt(mask, min_peak_dist=6):
+    """Split merged object clusters into individual particles using EDT peak Voronoi partitioning."""
+    if not np.any(mask):
+        return np.zeros(mask.shape, dtype=np.int32), 0
+
+    edt = ndimage.distance_transform_edt(mask).astype(np.float32)
+    edt_s = gaussian_filter(edt, sigma=1.6)
+    fp = _disk_footprint(max(2, int(min_peak_dist)))
+    local_max = (edt_s == ndimage.maximum_filter(edt_s, footprint=fp)) & mask & (edt >= 2.0)
+    seeds, n_seeds = ndimage.label(local_max)
+    if n_seeds == 0:
+        return ndimage.label(mask)
+
+    comp_lbl, _ = ndimage.label(mask)
+    out_lbl = np.zeros(mask.shape, dtype=np.int32)
+    next_id = 1
+    for cid, sl in enumerate(ndimage.find_objects(comp_lbl), start=1):
+        if sl is None:
+            continue
+        sub_mask = (comp_lbl[sl] == cid)
+        sub_seeds = seeds[sl] * sub_mask
+        uniq_s = np.unique(sub_seeds)
+        uniq_s = uniq_s[uniq_s > 0]
+        if len(uniq_s) <= 1:
+            out_lbl[sl][sub_mask] = next_id
+            next_id += 1
+        else:
+            _, idx = ndimage.distance_transform_edt(sub_seeds == 0, return_indices=True)
+            nearest_seed = sub_seeds[idx[0], idx[1]]
+            for sid in uniq_s:
+                part = sub_mask & (nearest_seed == sid)
+                if part.sum() >= 10:
+                    out_lbl[sl][part] = next_id
+                    next_id += 1
+    return out_lbl, next_id - 1
+
+
+def _simplify_convex_polygon(pts_ccw, max_vertices=7, min_angle_deg=20.0):
+    """Simplify a 2D convex polygon by dropping nearly-collinear / tiny edges into crisp crystal faces."""
+    pts = [np.asarray(p, dtype=np.float64) for p in pts_ccw]
+    if len(pts) <= 4:
+        return np.array(pts)
+    cos_min_turn = np.cos(np.deg2rad(min_angle_deg))
+    while len(pts) > 4:
+        n = len(pts)
+        perim = sum(np.linalg.norm(pts[(i + 1) % n] - pts[i]) for i in range(n))
+        best_idx = -1
+        best_score = 1e18
+        for i in range(n):
+            p_prev = pts[(i - 1) % n]
+            p_curr = pts[i]
+            p_next = pts[(i + 1) % n]
+            v1 = p_curr - p_prev
+            v2 = p_next - p_curr
+            l1, l2 = np.linalg.norm(v1), np.linalg.norm(v2)
+            if l1 < 1e-6 or l2 < 1e-6:
+                best_idx = i
+                best_score = -1.0
+                break
+            cos_turn = np.dot(v1, v2) / (l1 * l2)
+            tri_area = 0.5 * abs(v1[0] * v2[1] - v1[1] * v2[0])
+            if cos_turn > cos_min_turn or len(pts) > max_vertices:
+                if tri_area < best_score:
+                    best_score = tri_area
+                    best_idx = i
+        if best_idx < 0:
+            break
+        if len(pts) <= max_vertices and best_score > (perim * 0.015) ** 2:
+            break
+        pts.pop(best_idx)
+    return np.array(pts)
+
+
+def _polygon_halfplane_sdf(poly_ccw, xs_grid, ys_grid):
+    """
+    Exact continuous analytical inward distance to a CCW convex polygon.
+    Linear ramps of this SDF form mathematically flat planar crystal facets
+    meeting along sharp straight ridges — eliminating diagonal grid pixelation.
+    """
+    min_d = np.full(xs_grid.shape, 1e9, dtype=np.float32)
+    n = len(poly_ccw)
+    for i in range(n):
+        x0, y0 = poly_ccw[i]
+        x1, y1 = poly_ccw[(i + 1) % n]
+        ex, ey = x1 - x0, y1 - y0
+        elen = np.hypot(ex, ey)
+        if elen < 1e-6:
+            continue
+        nx, ny = -ey / elen, ex / elen
+        d = (xs_grid - x0) * nx + (ys_grid - y0) * ny
+        min_d = np.minimum(min_d, d)
+    return min_d
+
+
+def synthesize_layered_heightmap(arr_u8, bg_mask, obj_mask, contrast,
+                                 substrate_lift=0.35, substrate_detail=0.22,
+                                 obj_height=0.48, blur_sigma=0.8,
+                                 shape_style="Faceted", obj_size=0.50,
+                                 return_refined=False, seg_obj_mask=None):
+    """
+    Combine 3 semantic layers into a 3D-printable normalized heightmap in [0, 1]:
+      - Background (bg_mask) stays at 0.0 (base plate)
+      - Substrate (fg & ~obj) is smoothly inpainted beneath objects so spheres stay continuous
+      - Objects protrude cleanly above the substrate:
+          * 'Faceted': splits merged crystals (optionally from a higher-res seg_obj_mask),
+            simplifies each convex hull to 4-7 straight edges, and sculpts exact analytical
+            half-plane truncated polyhedral pyramids (flat sloped crystal facets, zero sawtooth).
+          * 'Smooth': preserves exact organic mask silhouette with gentle rounded bevel.
+    """
+    h, w = arr_u8.shape
+    arr = arr_u8.astype(np.float32) / 255.0
+    fg_mask = ~bg_mask
+    use_faceted = (str(shape_style).lower() == "faceted")
+
+    refined_mask = obj_mask
+    n_refined = None
+
+    if use_faceted:
+        src_obj = seg_obj_mask if seg_obj_mask is not None else obj_mask
+        sh_src, sw_src = src_obj.shape
+        sx = w / float(sw_src)
+        sy = h / float(sh_src)
+
+        crystal_height = np.zeros((h, w), dtype=np.float32)
+        crystal_mask = np.zeros((h, w), dtype=bool)
+        n_crystals = 0
+
+        if np.any(src_obj):
+            min_dist = max(4, int(round(min(sh_src, sw_src) * (0.024 + 0.026 * float(obj_size)))))
+            inst_lbl, _ = _watershed_split_edt(src_obj, min_peak_dist=min_dist)
+            min_area_src = max(12, int(0.00035 * sh_src * sw_src))
+
+            for cid, sl in enumerate(ndimage.find_objects(inst_lbl), start=1):
+                if sl is None:
+                    continue
+                sub = (inst_lbl[sl] == cid)
+                area_src = int(sub.sum())
+                if area_src < min_area_src:
+                    continue
+
+                y0_sl, x0_sl = sl[0].start, sl[1].start
+                ys_l, xs_l = np.nonzero(sub)
+                xs_t = (xs_l + x0_sl + 0.5) * sx
+                ys_t = (ys_l + y0_sl + 0.5) * sy
+                pts_t = np.column_stack([xs_t, ys_t])
+
+                if len(pts_t) < 5:
+                    continue
+                try:
+                    hull = ConvexHull(pts_t)
+                except Exception:
+                    continue
+
+                hull_area_t = float(hull.volume)  # 2D area
+                area_t = area_src * sx * sy
+                solidity = area_t / max(hull_area_t, 1e-4)
+                if solidity < 0.48 or hull_area_t > area_t * 2.1:
+                    continue
+
+                poly = _simplify_convex_polygon(pts_t[hull.vertices], max_vertices=7, min_angle_deg=20.0)
+                if len(poly) < 3:
+                    continue
+
+                px, py = poly[:, 0], poly[:, 1]
+                signed_area = 0.5 * float(np.sum(px * np.roll(py, -1) - np.roll(px, -1) * py))
+                if signed_area < 0:
+                    poly = poly[::-1]
+                    px, py = poly[:, 0], poly[:, 1]
+
+                bx0 = max(0, int(np.floor(px.min())) - 2)
+                bx1 = min(w, int(np.ceil(px.max())) + 3)
+                by0 = max(0, int(np.floor(py.min())) - 2)
+                by1 = min(h, int(np.ceil(py.max())) + 3)
+                if bx1 <= bx0 + 1 or by1 <= by0 + 1:
+                    continue
+
+                gx, gy = np.meshgrid(
+                    np.arange(bx0, bx1, dtype=np.float32) + 0.5,
+                    np.arange(by0, by1, dtype=np.float32) + 0.5,
+                )
+                sdf = _polygon_halfplane_sdf(poly, gx, gy)
+                max_d = float(sdf.max())
+                if max_d < 0.8:
+                    continue
+
+                # Truncated polyhedral pyramid: flat sloped side facets (>=2.3 grid cells -> zero sawtooth)
+                # meeting a crisp polygonal top table with subtle crystalline crown ridge.
+                slope_w = max(2.3, max_d * 0.62)
+                base_pyr = np.clip(sdf / slope_w, 0.0, 1.0)
+                crown = np.clip(sdf / max(max_d, 1e-4), 0.0, 1.0)
+                prof = base_pyr * (0.82 + 0.18 * crown)
+                fg_box = fg_mask[by0:by1, bx0:bx1]
+                prof *= fg_box
+
+                crystal_height[by0:by1, bx0:bx1] = np.maximum(crystal_height[by0:by1, bx0:bx1], prof)
+                crystal_mask[by0:by1, bx0:bx1] |= (sdf > 0.0) & fg_box
+                n_crystals += 1
+
+        refined_mask = crystal_mask
+        n_refined = n_crystals
+        obj_profile = crystal_height
+    else:
+        # Organic / smooth mode
+        if np.any(obj_mask):
+            edt = ndimage.distance_transform_edt(obj_mask).astype(np.float32)
+            bevel_r = max(2.0, min(h, w) * 0.015)
+            obj_bevel = np.tanh(edt / bevel_r)
+            obj_c = contrast[obj_mask]
+            c_p95 = float(np.percentile(obj_c, 95)) + 1e-5
+            obj_facet = np.clip(contrast / c_p95, 0.0, 1.0)
+            obj_profile = (0.72 * obj_bevel + 0.28 * obj_facet) * obj_mask
+        else:
+            obj_profile = np.zeros_like(arr)
+
+    # 2. Continuous substrate surface (inpainted under detected objects)
+    sub_only = fg_mask & (~refined_mask)
+    if np.any(sub_only):
+        sub_vals = arr[sub_only]
+        s_lo, s_hi = np.percentile(sub_vals, [2.0, 98.0])
+        sub_norm = np.clip((arr - s_lo) / (s_hi - s_lo + 1e-5), 0.0, 1.0)
+        _, sub_idx = ndimage.distance_transform_edt(~sub_only, return_indices=True)
+        sub_inpainted = sub_norm[sub_idx[0], sub_idx[1]]
+        sub_inpainted_smooth = gaussian_filter(sub_inpainted, sigma=3.0)
+        sub_surface = np.where(sub_only, sub_norm, sub_inpainted_smooth)
+        sub_surface = gaussian_filter(sub_surface, sigma=0.85)
+    else:
+        sub_surface = np.zeros_like(arr)
+
+    fg_soft = gaussian_filter(fg_mask.astype(np.float32), sigma=1.4 if use_faceted else 1.6)
+    eff_lift = float(substrate_lift) if bg_mask.mean() > 0.01 else 0.0
+    H_sub = fg_soft * (eff_lift + float(substrate_detail) * sub_surface)
+
+    if use_faceted:
+        # Analytical SDF slopes are already sub-pixel continuous — no post-blur needed!
+        H = H_sub + float(obj_height) * obj_profile
+    else:
+        H = H_sub + float(obj_height) * obj_profile
+        if blur_sigma > 0.05:
+            H = gaussian_filter(H, sigma=float(blur_sigma))
+
+    h_min, h_max = float(H.min()), float(H.max())
+    if h_max - h_min > 1e-6:
+        H = (H - h_min) / (h_max - h_min)
+    else:
+        H = np.zeros_like(H)
+
+    H = np.clip(H, 0.0, 1.0).astype(np.float32)
+    if return_refined:
+        return H, refined_mask, n_refined
+    return H
+
+
+def render_layer_overlay(arr_u8, bg_mask, obj_mask):
+    """Render an RGB diagnostic overlay: Blue = Background void, Gray = Substrate, Orange = Protruding objects."""
+    base = arr_u8.astype(np.float32) / 255.0
+    rgb = np.stack([base, base, base], axis=-1)
+
+    if np.any(bg_mask):
+        rgb[bg_mask] = rgb[bg_mask] * 0.28 + np.array([0.12, 0.38, 0.88], dtype=np.float32) * 0.72
+
+    if np.any(obj_mask):
+        rgb[obj_mask] = rgb[obj_mask] * 0.35 + np.array([0.96, 0.45, 0.08], dtype=np.float32) * 0.65
+        # Crisp bright orange outline around detected objects for instant visual clarity
+        eroded = ndimage.binary_erosion(obj_mask, iterations=1)
+        outline = obj_mask & (~eroded)
+        rgb[outline] = np.array([1.0, 0.65, 0.15], dtype=np.float32)
+
+    return Image.fromarray((np.clip(rgb, 0.0, 1.0) * 255).astype(np.uint8))
+
+
+# ==============================================================================
 # SECTION 5: TKINTER VECTOR TEXTURE ICONS
 # ==============================================================================
 
@@ -715,6 +1173,17 @@ class TAMPGUI:
         self.chroma_relief_var = tk.DoubleVar(value=float(self.cfg.get("chroma_texture_relief", 0.6)))
         self.chroma_polarity_var = tk.BooleanVar(value=self.cfg.get("chroma_polarity_inverted", False))
 
+        # Object & Layer Relief (inside TAMP-OS Classic)
+        self.obj_detect_enabled_var = tk.BooleanVar(value=bool(self.cfg.get("obj_detect_enabled", False)))
+        self.obj_polarity_var = tk.StringVar(value=self.cfg.get("obj_polarity", "Dark on bright"))
+        self.obj_bg_sens_var = tk.DoubleVar(value=float(self.cfg.get("obj_bg_sens", 0.50)))
+        self.obj_sens_var = tk.DoubleVar(value=float(self.cfg.get("obj_sens", 0.50)))
+        self.obj_size_var = tk.DoubleVar(value=float(self.cfg.get("obj_size", 0.50)))
+        self.obj_sub_lift_var = tk.DoubleVar(value=float(self.cfg.get("obj_substrate_lift", 0.35)))
+        self.obj_height_var = tk.DoubleVar(value=float(self.cfg.get("obj_height", 0.45)))
+        self.obj_shape_var = tk.StringVar(value=self.cfg.get("obj_shape", "Faceted"))
+        self.obj_preview_mode_var = tk.StringVar(value=self.cfg.get("obj_preview_mode", "Relief 3D"))
+
         self.advanced_open = tk.BooleanVar(value=False)
         self.status_var = tk.StringVar(value="Ready.")
 
@@ -738,7 +1207,7 @@ class TAMPGUI:
                       fg_color="#334155", text_color="#F8FAFC", hover_color="#475569",
                       corner_radius=8, width=100, height=32, command=self._show_help).pack(side="right", padx=6)
 
-        ctk.CTkLabel(header_right, text="v2.1", font=("Segoe UI", 11, "bold"),
+        ctk.CTkLabel(header_right, text="v2.2", font=("Segoe UI", 11, "bold"),
                      text_color="#38BDF8").pack(side="right", padx=10)
 
         # Segmented Mode Switch [ TAMP-OS | TAMP-OS Chroma ]
@@ -836,18 +1305,21 @@ class TAMPGUI:
                       width=96, height=28, command=self._add_images_dialog).pack(side="left")
 
         # Table header row
-        th = ctk.CTkFrame(self.card_images, fg_color="transparent")
-        th.pack(fill="x", padx=20, pady=(6, 2))
-        th.columnconfigure(0, weight=1)
-        th.columnconfigure(1, minsize=96)
-        th.columnconfigure(2, minsize=80)
-        th.columnconfigure(3, minsize=32)
+        self.tbl_hdr = ctk.CTkFrame(self.card_images, fg_color="transparent")
+        self.tbl_hdr.pack(fill="x", padx=20, pady=(6, 2))
+        self.tbl_hdr.columnconfigure(0, weight=1)
+        self.tbl_hdr.columnconfigure(1, minsize=88)
+        self.tbl_hdr.columnconfigure(2, minsize=68)
+        self.tbl_hdr.columnconfigure(3, minsize=72)
+        self.tbl_hdr.columnconfigure(4, minsize=30)
 
-        ctk.CTkLabel(th, text="Image", font=("Segoe UI", 11, "bold"), text_color="#64748B", anchor="w").grid(row=0, column=0, sticky="w")
-        ctk.CTkLabel(th, text="Quality", font=("Segoe UI", 11, "bold"), text_color="#64748B").grid(row=0, column=1)
-        self.th_invert_lbl = ctk.CTkLabel(th, text="Invert", font=("Segoe UI", 11, "bold"), text_color="#64748B")
+        ctk.CTkLabel(self.tbl_hdr, text="Image", font=("Segoe UI", 11, "bold"), text_color="#64748B", anchor="w").grid(row=0, column=0, sticky="w")
+        ctk.CTkLabel(self.tbl_hdr, text="Quality", font=("Segoe UI", 11, "bold"), text_color="#64748B").grid(row=0, column=1)
+        self.th_invert_lbl = ctk.CTkLabel(self.tbl_hdr, text="Invert", font=("Segoe UI", 11, "bold"), text_color="#64748B")
         self.th_invert_lbl.grid(row=0, column=2)
-        ctk.CTkLabel(th, text="").grid(row=0, column=3)
+        self.th_smartbg_lbl = ctk.CTkLabel(self.tbl_hdr, text="Smart BG", font=("Segoe UI", 11, "bold"), text_color="#2563EB")
+        self.th_smartbg_lbl.grid(row=0, column=3)
+        ctk.CTkLabel(self.tbl_hdr, text="").grid(row=0, column=4)
 
         # Image list items container
         self.tbl_items_frame = ctk.CTkScrollableFrame(self.card_images, corner_radius=8, fg_color="transparent", height=130)
@@ -1023,6 +1495,150 @@ class TAMPGUI:
 
         self._refresh_texture_buttons()
         self._redraw_colormap_bar()
+
+        # -------------------- CLASSIC: OBJECT & LAYER RELIEF CARD --------------------
+        self.card_object = ctk.CTkFrame(rf, corner_radius=12, fg_color="#FFFFFF", border_width=1, border_color="#E2E8F0")
+        # Packed by _update_mode_ui() only when mode == "os"
+
+        obj_hdr = ctk.CTkFrame(self.card_object, fg_color="transparent")
+        obj_hdr.pack(fill="x", padx=16, pady=(12, 8))
+
+        obj_title_box = ctk.CTkFrame(obj_hdr, fg_color="transparent")
+        obj_title_box.pack(side="left", fill="x", expand=True)
+        ctk.CTkLabel(obj_title_box, text="Smart BG · object relief", font=("Segoe UI", 14, "bold"),
+                     text_color="#0F172A").pack(anchor="w")
+        ctk.CTkLabel(obj_title_box, text="Keep dark void low while raising particles above the substrate",
+                     font=("Segoe UI", 10), text_color="#64748B").pack(anchor="w")
+
+        self.sw_obj_detect = ctk.CTkSwitch(
+            obj_hdr, text="", variable=self.obj_detect_enabled_var,
+            onvalue=True, offvalue=False, width=44,
+            progress_color="#2563EB", button_color="#FFFFFF", button_hover_color="#F1F5F9",
+            command=self._on_obj_toggle_changed
+        )
+        self.sw_obj_detect.pack(side="right", padx=(6, 0))
+
+        ctk.CTkButton(
+            obj_hdr, text="All", font=("Segoe UI", 10, "bold"), width=38, height=24, corner_radius=6,
+            fg_color="#EFF6FF", text_color="#2563EB", hover_color="#DBEAFE",
+            border_width=1, border_color="#BFDBFE", command=self._apply_smartbg_to_all
+        ).pack(side="right", padx=(4, 4))
+
+        # Collapsible body (visible only when Object & Layer Relief switch is ON)
+        self.obj_body = ctk.CTkFrame(self.card_object, fg_color="transparent")
+
+        # Row 1: Polarity + Reset
+        obj_r1 = ctk.CTkFrame(self.obj_body, fg_color="transparent")
+        obj_r1.pack(fill="x", padx=16, pady=(2, 6))
+        ctk.CTkLabel(obj_r1, text="Objects:", font=("Segoe UI", 11, "bold"),
+                     text_color="#334155").pack(side="left")
+
+        self.obj_pol_seg = ctk.CTkSegmentedButton(
+            obj_r1, values=["Dark on bright", "Bright on dark"],
+            font=("Segoe UI", 10, "bold"), corner_radius=6, height=26,
+            selected_color="#2563EB", selected_hover_color="#1D4ED8",
+            unselected_color="#64748B", unselected_hover_color="#475569",
+            text_color="#FFFFFF", command=self._on_obj_polarity_changed
+        )
+        self.obj_pol_seg.set(self.obj_polarity_var.get())
+        self.obj_pol_seg.pack(side="left", padx=8)
+
+        ctk.CTkButton(
+            obj_r1, text="Reset", font=("Segoe UI", 10), width=52, height=24, corner_radius=6,
+            fg_color="transparent", text_color="#64748B", hover_color="#F1F5F9",
+            border_width=1, border_color="#CBD5E1", command=self._reset_obj_defaults
+        ).pack(side="right")
+
+        # Row 2: Shape style (Faceted polyhedra vs Smooth organic)
+        obj_r_shape = ctk.CTkFrame(self.obj_body, fg_color="transparent")
+        obj_r_shape.pack(fill="x", padx=16, pady=(0, 6))
+        ctk.CTkLabel(obj_r_shape, text="Shape:", font=("Segoe UI", 11, "bold"),
+                     text_color="#334155").pack(side="left")
+
+        self.obj_shape_seg = ctk.CTkSegmentedButton(
+            obj_r_shape, values=["Faceted", "Smooth"],
+            font=("Segoe UI", 10, "bold"), corner_radius=6, height=26,
+            selected_color="#2563EB", selected_hover_color="#1D4ED8",
+            unselected_color="#64748B", unselected_hover_color="#475569",
+            text_color="#FFFFFF", command=self._on_obj_shape_changed
+        )
+        self.obj_shape_seg.set(self.obj_shape_var.get())
+        self.obj_shape_seg.pack(side="left", padx=8)
+
+        ctk.CTkLabel(obj_r_shape, text="Crystalline prisms vs organic",
+                     font=("Segoe UI", 9), text_color="#64748B").pack(side="left", padx=4)
+
+        # Row 3: Preview View (Relief 3D vs Mask overlay) + Stats pill
+        obj_r2 = ctk.CTkFrame(self.obj_body, fg_color="transparent")
+        obj_r2.pack(fill="x", padx=16, pady=(0, 8))
+        ctk.CTkLabel(obj_r2, text="Preview:", font=("Segoe UI", 11, "bold"),
+                     text_color="#334155").pack(side="left")
+
+        self.obj_prev_seg = ctk.CTkSegmentedButton(
+            obj_r2, values=["Relief 3D", "Mask overlay"],
+            font=("Segoe UI", 10, "bold"), corner_radius=6, height=26,
+            selected_color="#2563EB", selected_hover_color="#1D4ED8",
+            unselected_color="#64748B", unselected_hover_color="#475569",
+            text_color="#FFFFFF", command=self._on_obj_preview_mode_changed
+        )
+        self.obj_prev_seg.set(self.obj_preview_mode_var.get())
+        self.obj_prev_seg.pack(side="left", padx=8)
+
+        self.lbl_obj_stats = ctk.CTkLabel(
+            obj_r2, text="BG 0% · 0 objects", font=("Segoe UI", 10, "bold"),
+            fg_color="#EFF6FF", text_color="#1D4ED8", corner_radius=8, padx=8, pady=2
+        )
+        self.lbl_obj_stats.pack(side="right")
+
+        # Sliders helper
+        def add_obj_slider(parent, label_text, var, vmin, vmax, fmt_fn, hint_text=None):
+            hdr = ctk.CTkFrame(parent, fg_color="transparent")
+            hdr.pack(fill="x", padx=16, pady=(4, 0))
+            ctk.CTkLabel(hdr, text=label_text, font=("Segoe UI", 10, "bold"),
+                         text_color="#334155").pack(side="left")
+            val_lbl = ctk.CTkLabel(hdr, text=fmt_fn(var.get()), font=("Segoe UI", 10, "bold"),
+                                   text_color="#2563EB")
+            val_lbl.pack(side="right")
+
+            def on_move(v, lbl=val_lbl, fn=fmt_fn):
+                lbl.configure(text=fn(float(v)))
+
+            sl = ctk.CTkSlider(
+                parent, from_=vmin, to=vmax, variable=var, height=16,
+                progress_color="#2563EB", button_color="#2563EB", button_hover_color="#1D4ED8",
+                command=on_move
+            )
+            sl.pack(fill="x", padx=16, pady=(2, 2))
+            sl.bind("<ButtonRelease-1>", lambda e: self._on_obj_param_commit())
+            if hint_text:
+                ctk.CTkLabel(parent, text=hint_text, font=("Segoe UI", 9),
+                             text_color="#64748B").pack(anchor="w", padx=16, pady=(0, 3))
+            return val_lbl
+
+        self.lbl_obj_bg_val = add_obj_slider(
+            self.obj_body, "Background void removal:", self.obj_bg_sens_var, 0.0, 1.0,
+            lambda v: "Off" if v <= 0.02 else f"{int(round(v * 100))}%",
+            "Set to 0% for close-ups without black background"
+        )
+        self.lbl_obj_sens_val = add_obj_slider(
+            self.obj_body, "Object sensitivity:", self.obj_sens_var, 0.0, 1.0,
+            lambda v: f"{int(round(v * 100))}%"
+        )
+        self.lbl_obj_size_val = add_obj_slider(
+            self.obj_body, "Object scale (particle size):", self.obj_size_var, 0.0, 1.0,
+            lambda v: "Small" if v < 0.33 else ("Large" if v > 0.67 else "Medium")
+        )
+        self.lbl_obj_sub_val = add_obj_slider(
+            self.obj_body, "Substrate elevation:", self.obj_sub_lift_var, 0.0, 0.60,
+            lambda v: f"{int(round(v * 100))}%"
+        )
+        self.lbl_obj_h_val = add_obj_slider(
+            self.obj_body, "Object protrusion:", self.obj_height_var, 0.10, 0.85,
+            lambda v: f"{int(round(v * 100))}%",
+            "Blue = void base · Gray = substrate · Orange = raised objects"
+        )
+        # Small bottom breathing room inside obj_body
+        ctk.CTkFrame(self.obj_body, fg_color="transparent", height=6).pack()
 
         # -------------------- SHARED: 2. PRINTER --------------------
         self.card_printer = ctk.CTkFrame(rf, corner_radius=12, fg_color="#FFFFFF", border_width=1, border_color="#E2E8F0")
@@ -1228,23 +1844,54 @@ class TAMPGUI:
         self._refresh_image_table()
         self._update_preview()
 
+    def _selected_smart_bg(self):
+        """Return whether Smart BG object relief is active for the currently selected image."""
+        if self.images_data and 0 <= self.selected_idx < len(self.images_data):
+            return bool(self.images_data[self.selected_idx].get("smart_bg", False))
+        return bool(self.obj_detect_enabled_var.get())
+
     def _update_mode_ui(self):
         if self.mode == "os":
             self.card_chroma.pack_forget()
+            self.card_object.pack(fill="x", pady=(0, 10), before=self.card_printer)
+            obj_on = self._selected_smart_bg()
+            self.obj_detect_enabled_var.set(obj_on)
+            if obj_on:
+                self.obj_body.pack(fill="x")
+            else:
+                self.obj_body.pack_forget()
+
             if hasattr(self, "lbl_colormap_fallback"):
                 self.lbl_colormap_fallback.pack_forget()
-            if hasattr(self, "prev_img_box"):
-                self.prev_img_box.configure(height=210)
             self.th_invert_lbl.configure(text="Invert")
-            self.lbl_preview_title.configure(text="Relief preview")
-            self.lbl_preview_hint.configure(text="Light = raised, dark = low. Check this before generating: if the feature you want to feel is sunk, tick Invert.")
+            if hasattr(self, "th_smartbg_lbl"):
+                self.th_smartbg_lbl.grid(row=0, column=3)
             self.btn_generate.configure(text="Generate print files")
-            self.plot_container.pack_forget()
+
+            if obj_on:
+                if hasattr(self, "prev_img_box"):
+                    self.prev_img_box.configure(height=180)
+                self.lbl_preview_title.configure(text="Smart BG relief preview")
+                self.lbl_preview_hint.configure(
+                    text="3-layer tactile relief: dark background stays low, substrate rises mid-height, and detected objects protrude on top."
+                )
+                self.plot_container.pack(fill="x", padx=16, pady=(4, 6), before=self.lbl_preview_hint)
+            else:
+                if hasattr(self, "prev_img_box"):
+                    self.prev_img_box.configure(height=210)
+                self.lbl_preview_title.configure(text="Relief preview")
+                self.lbl_preview_hint.configure(
+                    text="Light = raised, dark = low. Tick Invert to flip, or tick Smart BG for dark particles on a bright substrate."
+                )
+                self.plot_container.pack_forget()
         else:
+            self.card_object.pack_forget()
             self.card_chroma.pack(fill="x", pady=(0, 10), before=self.card_printer)
             if hasattr(self, "prev_img_box"):
                 self.prev_img_box.configure(height=180)
             self.th_invert_lbl.configure(text="Polarity")
+            if hasattr(self, "th_smartbg_lbl"):
+                self.th_smartbg_lbl.grid_forget()
             self.lbl_preview_title.configure(text="Live tactile preview")
             self.lbl_preview_hint.configure(text=f"Shaded relief with {self.chroma_texture_var.get()} texture. Grazing light shows how it will feel under the finger.")
             self.btn_generate.configure(text="Generate tactile files")
@@ -1255,6 +1902,80 @@ class TAMPGUI:
 
         self._refresh_texture_buttons()
         self._update_status_summary()
+
+    # --------------------------------------------------------------------------
+    # OBJECT & LAYER RELIEF HANDLERS
+    # --------------------------------------------------------------------------
+    def _save_obj_settings(self):
+        self.cfg["obj_detect_enabled"] = bool(self.obj_detect_enabled_var.get())
+        self.cfg["obj_polarity"] = self.obj_polarity_var.get()
+        self.cfg["obj_bg_sens"] = round(float(self.obj_bg_sens_var.get()), 3)
+        self.cfg["obj_sens"] = round(float(self.obj_sens_var.get()), 3)
+        self.cfg["obj_size"] = round(float(self.obj_size_var.get()), 3)
+        self.cfg["obj_substrate_lift"] = round(float(self.obj_sub_lift_var.get()), 3)
+        self.cfg["obj_height"] = round(float(self.obj_height_var.get()), 3)
+        self.cfg["obj_shape"] = self.obj_shape_var.get()
+        self.cfg["obj_preview_mode"] = self.obj_preview_mode_var.get()
+        save_settings(self.cfg)
+
+    def _on_obj_toggle_changed(self):
+        state = bool(self.obj_detect_enabled_var.get())
+        if self.images_data and 0 <= self.selected_idx < len(self.images_data):
+            self.images_data[self.selected_idx]["smart_bg"] = state
+        self._save_obj_settings()
+        self._update_mode_ui()
+        self._refresh_image_table()
+        self._update_preview()
+
+    def _apply_smartbg_to_all(self):
+        if not self.images_data:
+            return
+        # Toggle: if all are already enabled, turn all off; otherwise turn all on
+        new_state = not all(bool(img.get("smart_bg", False)) for img in self.images_data)
+        for img in self.images_data:
+            img["smart_bg"] = new_state
+        self.obj_detect_enabled_var.set(new_state)
+        self._save_obj_settings()
+        self._update_mode_ui()
+        self._refresh_image_table()
+        self._update_preview()
+
+    def _on_obj_polarity_changed(self, value):
+        self.obj_polarity_var.set(value)
+        self._save_obj_settings()
+        self._update_preview()
+
+    def _on_obj_shape_changed(self, value):
+        self.obj_shape_var.set(value)
+        self._save_obj_settings()
+        self._update_preview()
+
+    def _on_obj_preview_mode_changed(self, value):
+        self.obj_preview_mode_var.set(value)
+        self._save_obj_settings()
+        self._update_preview()
+
+    def _on_obj_param_commit(self):
+        self._save_obj_settings()
+        self._update_preview()
+
+    def _reset_obj_defaults(self):
+        self.obj_polarity_var.set("Dark on bright")
+        self.obj_pol_seg.set("Dark on bright")
+        self.obj_shape_var.set("Faceted")
+        self.obj_shape_seg.set("Faceted")
+        self.obj_bg_sens_var.set(0.50)
+        self.obj_sens_var.set(0.50)
+        self.obj_size_var.set(0.50)
+        self.obj_sub_lift_var.set(0.35)
+        self.obj_height_var.set(0.45)
+        self.lbl_obj_bg_val.configure(text="50%")
+        self.lbl_obj_sens_val.configure(text="50%")
+        self.lbl_obj_size_val.configure(text="Medium")
+        self.lbl_obj_sub_val.configure(text="35%")
+        self.lbl_obj_h_val.configure(text="45%")
+        self._save_obj_settings()
+        self._update_preview()
 
     # --------------------------------------------------------------------------
     # COLORMAP & TEXTURE SELECTION
@@ -1391,6 +2112,7 @@ class TAMPGUI:
                         "height": analysis["height"],
                         "quality": suggested,
                         "invert": bool(self.cfg.get("chroma_polarity_inverted", False)) if self.mode == "chroma" else False,
+                        "smart_bg": False,
                         "analysis": analysis
                     })
                     added_any = True
@@ -1452,6 +2174,7 @@ class TAMPGUI:
             def make_row_click(i=idx):
                 def handler(e=None):
                     self.selected_idx = i
+                    self._update_mode_ui()
                     self._refresh_image_table()
                     self._update_preview()
                 return handler
@@ -1507,16 +2230,45 @@ class TAMPGUI:
             inv_var = tk.BooleanVar(value=img["invert"])
             inv_txt = ("Inverted" if img["invert"] else "Normal") if self.mode == "chroma" else ("On" if img["invert"] else "Off")
 
-            def make_inv_toggle(i=idx, v=inv_var):
+            inv_chk = ctk.CTkCheckBox(row_card, text=inv_txt, variable=inv_var, width=54, height=20, checkbox_width=18, checkbox_height=18,
+                                      corner_radius=4, bg_color=card_bg, fg_color="#2563EB", text_color="#0F172A", font=("Segoe UI", 11))
+
+            def make_inv_toggle(i=idx, v=inv_var, chk=inv_chk):
                 def handler():
-                    self.images_data[i]["invert"] = v.get()
+                    val = v.get()
+                    self.images_data[i]["invert"] = val
+                    chk.configure(text=("Inverted" if val else "Normal") if self.mode == "chroma" else ("On" if val else "Off"))
                     self._update_preview()
                 return handler
 
-            inv_chk = ctk.CTkCheckBox(row_card, text=inv_txt, variable=inv_var, width=20, height=20, checkbox_width=18, checkbox_height=18,
-                                      corner_radius=4, bg_color=card_bg, fg_color="#2563EB", text_color="#0F172A", font=("Segoe UI", 11),
-                                      command=make_inv_toggle(idx, inv_var))
-            inv_chk.pack(side="left", padx=8)
+            inv_chk.configure(command=make_inv_toggle(idx, inv_var, inv_chk))
+            inv_chk.pack(side="left", padx=6)
+
+            # Smart BG Checkbox (TAMP-OS classic mode only)
+            if self.mode == "os":
+                sbg_val = bool(img.get("smart_bg", False))
+                sbg_var = tk.BooleanVar(value=sbg_val)
+                sbg_chk = ctk.CTkCheckBox(
+                    row_card, text="On" if sbg_val else "Off", variable=sbg_var,
+                    width=56, height=20, checkbox_width=18, checkbox_height=18,
+                    corner_radius=4, bg_color=card_bg, fg_color="#2563EB",
+                    text_color="#1D4ED8" if sbg_val else "#64748B", font=("Segoe UI", 11)
+                )
+
+                def make_sbg_toggle(i=idx, v=sbg_var):
+                    def handler():
+                        val = bool(v.get())
+                        self.images_data[i]["smart_bg"] = val
+                        self.selected_idx = i
+                        self.obj_detect_enabled_var.set(val)
+                        self._save_obj_settings()
+                        self._update_mode_ui()
+                        self._refresh_image_table()
+                        self._update_preview()
+                    return handler
+
+                sbg_chk.configure(command=make_sbg_toggle(idx, sbg_var))
+                sbg_chk.pack(side="left", padx=6)
 
             # Delete button (✕)
             del_btn = ctk.CTkButton(row_card, text="✕", width=24, height=24, corner_radius=12,
@@ -1578,6 +2330,69 @@ class TAMPGUI:
     # --------------------------------------------------------------------------
     # LIVE TACTILE PREVIEW & CROSS-SECTION
     # --------------------------------------------------------------------------
+    def _effective_obj_polarity(self, invert):
+        pol = self.obj_polarity_var.get()
+        if invert:
+            return "Bright on dark" if "dark" in pol.lower().split("on")[0] else "Dark on bright"
+        return pol
+
+    def _compute_os_object_relief(self, raw_img, cols, rows, invert=False, blur_scale=1.0):
+        """Run 3-layer object detection & heightmap synthesis using current UI parameters."""
+        gray_src = raw_img.convert("L")
+        arr_u8 = np.array(gray_src.resize((cols, rows), Image.LANCZOS), dtype=np.uint8)
+        eff_pol = self._effective_obj_polarity(invert)
+        shape_style = self.obj_shape_var.get()
+        bg_sens = float(self.obj_bg_sens_var.get())
+        obj_sens = float(self.obj_sens_var.get())
+        obj_size = float(self.obj_size_var.get())
+
+        # For Faceted mode, segment at higher internal resolution (up to 512 px) so
+        # closely spaced crystals stay cleanly separated even for Medium/Low STL exports.
+        if shape_style.lower() == "faceted" and cols < 512:
+            seg_cols = min(512, max(cols * 2, 384))
+            seg_rows = max(4, int(round(seg_cols * rows / max(1, cols))))
+            arr_hi = np.array(gray_src.resize((seg_cols, seg_rows), Image.LANCZOS), dtype=np.uint8)
+            bg_hi, obj_hi, contrast_hi, n_objects = detect_object_layers(
+                arr_hi,
+                bg_sensitivity=bg_sens,
+                obj_sensitivity=obj_sens,
+                obj_size=obj_size,
+                obj_polarity=eff_pol,
+            )
+            bg_mask = ndimage.zoom(bg_hi.astype(np.float32), (rows / seg_rows, cols / seg_cols), order=1) > 0.5
+            obj_mask = ndimage.zoom(obj_hi.astype(np.float32), (rows / seg_rows, cols / seg_cols), order=1) > 0.5
+            contrast = ndimage.zoom(contrast_hi, (rows / seg_rows, cols / seg_cols), order=1)[:rows, :cols]
+            seg_obj_mask = obj_hi
+        else:
+            bg_mask, obj_mask, contrast, n_objects = detect_object_layers(
+                arr_u8,
+                bg_sensitivity=bg_sens,
+                obj_sensitivity=obj_sens,
+                obj_size=obj_size,
+                obj_polarity=eff_pol,
+            )
+            seg_obj_mask = None
+
+        try:
+            blur_s = float(self.blur_var.get() or 1.2)
+        except Exception:
+            blur_s = 1.2
+
+        H, refined_mask, n_ref = synthesize_layered_heightmap(
+            arr_u8, bg_mask, obj_mask, contrast,
+            substrate_lift=float(self.obj_sub_lift_var.get()),
+            substrate_detail=0.22,
+            obj_height=float(self.obj_height_var.get()),
+            blur_sigma=max(0.0, blur_s * 0.65 * blur_scale),
+            shape_style=shape_style,
+            obj_size=obj_size,
+            return_refined=True,
+            seg_obj_mask=seg_obj_mask,
+        )
+        if n_ref is not None:
+            n_objects = n_ref
+        return H, arr_u8, bg_mask, refined_mask, n_objects, eff_pol
+
     def _update_preview(self):
         if not self.images_data or self.selected_idx >= len(self.images_data):
             self.lbl_preview_fname.configure(text="")
@@ -1622,23 +2437,50 @@ class TAMPGUI:
 
         if self.mode == "os":
             self.lbl_colormap_fallback.pack_forget()
-            gray = raw_img.convert("L").resize((target_cols, target_rows), Image.LANCZOS)
-            arr = np.array(gray, dtype=np.float32) / 255.0
-            if invert:
-                arr = 1.0 - arr
-            self.lbl_meta_raised.configure(text="Dark areas" if invert else "Light areas")
+            if active.get("smart_bg", False):
+                H, arr_u8, bg_mask, obj_mask, n_objects, eff_pol = self._compute_os_object_relief(
+                    raw_img, target_cols, target_rows, invert=invert, blur_scale=(target_cols / 256.0)
+                )
+                bg_pct = int(round(float(bg_mask.mean()) * 100))
+                self.lbl_obj_stats.configure(text=f"BG {bg_pct}% · {n_objects} obj")
+                self.lbl_meta_raised.configure(
+                    text="Dark objects" if "dark" in eff_pol.lower().split("on")[0] else "Bright objects"
+                )
 
-            try:
-                blur_s = float(self.blur_var.get())
-                if blur_s > 0.05:
-                    arr = gaussian_filter(arr, sigma=blur_s * (target_cols / 256.0))
-            except Exception:
-                pass
+                if self.obj_preview_mode_var.get() == "Mask overlay":
+                    pil_disp = render_layer_overlay(arr_u8, bg_mask, obj_mask)
+                else:
+                    ls = LightSource(azdeg=315, altdeg=42)
+                    shaded = ls.shade(H, cmap=plt.cm.gray, blend_mode="overlay", vert_exag=2.4)
+                    pil_disp = Image.fromarray((shaded[:, :, :3] * 255).astype(np.uint8))
 
-            ls = LightSource(azdeg=315, altdeg=45)
-            shaded = ls.shade(arr, cmap=plt.cm.gray, blend_mode="overlay", vert_exag=1.5)
-            pil_shaded = Image.fromarray((shaded[:, :, :3] * 255).astype(np.uint8))
-            self._display_preview_image(pil_shaded)
+                self._display_preview_image(pil_disp)
+
+                try:
+                    base_thick = float(self.base_thickness_var.get() or 1.2)
+                    relief_mm = float(self.relief_var.get() or 3.0)
+                except Exception:
+                    base_thick, relief_mm = 1.2, 3.0
+                Z_total = base_thick + H * relief_mm
+                self._draw_cross_section_plot(Z_total, sz_x, base_thick)
+            else:
+                gray = raw_img.convert("L").resize((target_cols, target_rows), Image.LANCZOS)
+                arr = np.array(gray, dtype=np.float32) / 255.0
+                if invert:
+                    arr = 1.0 - arr
+                self.lbl_meta_raised.configure(text="Dark areas" if invert else "Light areas")
+
+                try:
+                    blur_s = float(self.blur_var.get())
+                    if blur_s > 0.05:
+                        arr = gaussian_filter(arr, sigma=blur_s * (target_cols / 256.0))
+                except Exception:
+                    pass
+
+                ls = LightSource(azdeg=315, altdeg=45)
+                shaded = ls.shade(arr, cmap=plt.cm.gray, blend_mode="overlay", vert_exag=1.5)
+                pil_shaded = Image.fromarray((shaded[:, :, :3] * 255).astype(np.uint8))
+                self._display_preview_image(pil_shaded)
 
         else:
             self.lbl_meta_raised.configure(text="High values (ramp)")
@@ -1683,7 +2525,7 @@ class TAMPGUI:
     def _display_preview_image(self, pil_img):
         w, h = pil_img.size
         max_w = 280
-        max_h = 180 if self.mode == "chroma" else 210
+        max_h = 180 if (self.mode == "chroma" or self._selected_smart_bg()) else 210
         scale = min(max_w / max(1, w), max_h / max(1, h))
         disp_w = max(1, int(w * scale))
         disp_h = max(1, int(h * scale))
@@ -1703,7 +2545,7 @@ class TAMPGUI:
         ax.plot(x_mm, profile_z, color="#1D4ED8", lw=1.5, label="Z(x) total")
         ax.axhline(z_base, color="#94A3B8", linestyle="--", lw=0.8, label=f"Base {z_base:.1f} mm")
         ax.set_xlim(0, width_mm)
-        ax.set_ylim(0, max(profile_z) * 1.25)
+        ax.set_ylim(0, max(0.5, float(np.max(profile_z)) * 1.25))
         ax.set_xlabel("X (mm)", fontsize=7, color="#475569", labelpad=1)
         ax.set_ylabel("Z (mm)", fontsize=7, color="#475569", labelpad=1)
         ax.tick_params(axis="both", labelsize=6, colors="#64748B", pad=1)
@@ -1745,18 +2587,23 @@ class TAMPGUI:
         raw = Image.open(img_path)
 
         if self.mode == "os":
-            gray = raw.convert("L").resize((cols, rows), Image.LANCZOS)
-            arr = np.array(gray, dtype=np.float32) / 255.0
-            if invert:
-                arr = 1.0 - arr
-            try:
-                blur_s = float(self.blur_var.get())
-                if blur_s > 0.05:
-                    arr = gaussian_filter(arr, sigma=blur_s * (cols / 256.0))
-            except Exception:
-                pass
-            relief_mm = float(self.relief_var.get())
-            base_thick = float(self.base_thickness_var.get())
+            relief_mm = float(self.relief_var.get() or 3.0)
+            base_thick = float(self.base_thickness_var.get() or 1.2)
+            if active.get("smart_bg", False):
+                arr, *_ = self._compute_os_object_relief(
+                    raw, cols, rows, invert=invert, blur_scale=(cols / 256.0)
+                )
+            else:
+                gray = raw.convert("L").resize((cols, rows), Image.LANCZOS)
+                arr = np.array(gray, dtype=np.float32) / 255.0
+                if invert:
+                    arr = 1.0 - arr
+                try:
+                    blur_s = float(self.blur_var.get())
+                    if blur_s > 0.05:
+                        arr = gaussian_filter(arr, sigma=blur_s * (cols / 256.0))
+                except Exception:
+                    pass
             Z = base_thick + arr * relief_mm
         else:
             cm = self.chroma_colormap_var.get()
@@ -1864,21 +2711,29 @@ class TAMPGUI:
         cols = q_res
         rows = max(2, int(round(cols * aspect)))
 
-        raw = Image.open(img_path).convert("L")
-        resized = raw.resize((cols, rows), Image.LANCZOS)
-        arr = np.array(resized, dtype=np.float32)
+        raw = Image.open(img_path)
 
-        # Contrast stretch
-        lo, hi = np.percentile(arr, [2.0, 98.0])
-        arr = np.clip((arr - lo) / (hi - lo + 1e-8), 0.0, 1.0)
+        if img_info.get("smart_bg", False):
+            arr, *_ = self._compute_os_object_relief(
+                raw, cols, rows, invert=invert, blur_scale=(cols / 256.0)
+            )
+            stl_name = f"{stem}_TAMP_OS_SmartBG_{quality}.stl"
+        else:
+            resized = raw.convert("L").resize((cols, rows), Image.LANCZOS)
+            arr = np.array(resized, dtype=np.float32)
 
-        # Blur
-        blur_s = float(self.blur_var.get() or 1.2)
-        if blur_s > 0:
-            arr = gaussian_filter(arr, sigma=blur_s)
+            # Contrast stretch
+            lo, hi = np.percentile(arr, [2.0, 98.0])
+            arr = np.clip((arr - lo) / (hi - lo + 1e-8), 0.0, 1.0)
 
-        if invert:
-            arr = 1.0 - arr
+            # Blur
+            blur_s = float(self.blur_var.get() or 1.2)
+            if blur_s > 0:
+                arr = gaussian_filter(arr, sigma=blur_s)
+
+            if invert:
+                arr = 1.0 - arr
+            stl_name = f"{stem}_TAMP_OS_{quality}.stl"
 
         if self.flip_var.get():
             arr = np.flipud(arr)
@@ -1886,7 +2741,6 @@ class TAMPGUI:
         base_th = float(self.base_thickness_var.get() or 1.2)
         relief = float(self.relief_var.get() or 3.0)
 
-        stl_name = f"{stem}_TAMP_OS_{quality}.stl"
         stl_path = out_dir / stl_name
         heightmap_to_stl(arr, stl_path, base_thickness_mm=base_th, max_relief_mm=relief,
                          physical_size_mm=(sz_x, sz_y))
@@ -1982,6 +2836,9 @@ class TAMPGUI:
             "TAMP-OS v2 Quick Guide\n\n"
             "1. Mode Switch:\n"
             "   - TAMP-OS: Translates grayscale microscopy images into tactile relief.\n"
+            "     Tick 'Smart BG' next to Invert on any image where dark particles sit on\n"
+            "     a bright substrate over a dark void (separates void, substrate & objects\n"
+            "     with Faceted polyhedral or Smooth organic sculpting).\n"
             "   - TAMP-OS Chroma: Decodes scientific colormaps (Inferno, Viridis, Turbo, SVD)\n"
             "     into dual-scale tactile models (macroscopic ramp + micro-textures).\n\n"
             "2. Texture Library (Chroma):\n"
